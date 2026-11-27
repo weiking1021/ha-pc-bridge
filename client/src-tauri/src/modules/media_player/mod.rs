@@ -40,9 +40,11 @@ struct StreamInner {
     buf: VecDeque<u8>,
     prefix: Vec<u8>,
     total_pushed: u64,
+    expected_len: Option<u64>,
     pos: u64,
     eof: bool,
     closed: bool,
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -59,12 +61,19 @@ impl StreamShared {
                 buf: VecDeque::with_capacity(64 * 1024),
                 prefix: Vec::new(),
                 total_pushed: 0,
+                expected_len: None,
                 pos: 0,
                 eof: false,
                 closed: false,
+                error: None,
             })),
             cvar: Arc::new(Condvar::new()),
         }
+    }
+
+    fn set_expected_len(&self, len: Option<u64>) {
+        let mut inner = self.lock.lock().unwrap();
+        inner.expected_len = len;
     }
 
     fn push_chunk(&self, chunk: &[u8]) -> bool {
@@ -90,6 +99,18 @@ impl StreamShared {
         let mut inner = self.lock.lock().unwrap();
         inner.eof = true;
         self.cvar.notify_all();
+    }
+
+    fn fail(&self, reason: String) {
+        let mut inner = self.lock.lock().unwrap();
+        inner.error = Some(reason);
+        inner.eof = true;
+        self.cvar.notify_all();
+    }
+
+    fn snapshot_status(&self) -> (u64, Option<u64>, Option<String>) {
+        let inner = self.lock.lock().unwrap();
+        (inner.total_pushed, inner.expected_len, inner.error.clone())
     }
 
     fn close(&self) {
@@ -134,8 +155,12 @@ impl Read for StreamingAudioReader {
                 }
                 inner.pos += n as u64;
 
-                if inner.pos >= PREFIX_CACHE_BYTES as u64 && inner.pos > inner.buf_start {
-                    let drop_count = (inner.pos - inner.buf_start) as usize;
+                const KEEP_BEHIND_BYTES: u64 = 64 * 1024;
+                if inner.pos >= PREFIX_CACHE_BYTES as u64
+                    && inner.pos > inner.buf_start.saturating_add(KEEP_BEHIND_BYTES)
+                {
+                    let drop_count =
+                        (inner.pos - inner.buf_start - KEEP_BEHIND_BYTES) as usize;
                     let actual_drop = drop_count.min(inner.buf.len());
                     inner.buf.drain(..actual_drop);
                     inner.buf_start += actual_drop as u64;
@@ -456,16 +481,23 @@ impl MediaPlayerModule {
             };
 
             const PREBUFFER_BYTES: usize = 64 * 1024;
+            const MAX_STREAM_RETRIES: u32 = 5;
+            let total_len: Option<u64> = resp.content_length();
+            shared.set_expected_len(total_len);
             let mut started_playback = false;
             let mut buffered_bytes: usize = 0;
+            let mut downloaded: u64 = 0;
+            let mut retries: u32 = 0;
 
             loop {
                 if play_gen.load(Ordering::SeqCst) != play_id {
                     shared.close();
                     break;
                 }
-                match resp.chunk().await {
+                let interruption_reason: Option<String> = match resp.chunk().await {
                     Ok(Some(chunk)) => {
+                        retries = 0;
+                        downloaded = downloaded.saturating_add(chunk.len() as u64);
                         buffered_bytes = buffered_bytes.saturating_add(chunk.len());
                         let shared_for_push = shared.clone();
                         let ok = tokio::task::spawn_blocking(move || {
@@ -485,33 +517,83 @@ impl MediaPlayerModule {
                                 cover_url: local_cover.clone(),
                             });
                         }
+                        continue;
                     }
                     Ok(None) => {
-                        shared.finish();
-                        if !started_playback && buffered_bytes > 0 {
-                            let _ = audio_tx.send(AudioCmd::PlayStream {
-                                shared: shared.clone(),
-                                title: title.clone(),
-                                artist: artist.clone(),
-                                cover_url: local_cover.clone(),
-                            });
+                        if let Some(expected) = total_len {
+                            if downloaded < expected {
+                                Some(format!(
+                                    "unexpected EOF at {downloaded}/{expected} bytes"
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         }
+                    }
+                    Err(e) => Some(e.to_string()),
+                };
+
+                let Some(reason) = interruption_reason else {
+                    shared.finish();
+                    if !started_playback && buffered_bytes > 0 {
+                        let _ = audio_tx.send(AudioCmd::PlayStream {
+                            shared: shared.clone(),
+                            title: title.clone(),
+                            artist: artist.clone(),
+                            cover_url: local_cover.clone(),
+                        });
+                    }
+                    break;
+                };
+
+                if retries < MAX_STREAM_RETRIES && downloaded > 0 {
+                    retries += 1;
+                    let backoff = Duration::from_millis(500 * (1u64 << (retries - 1).min(3)));
+                    tracing::warn!(
+                        "Stream interrupted for '{url}' ({reason}); retrying Range resume ({retries}/{MAX_STREAM_RETRIES}) in {backoff:?}"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    if play_gen.load(Ordering::SeqCst) != play_id {
+                        shared.close();
                         break;
                     }
-                    Err(e) => {
-                        tracing::warn!("Stream read ended for '{url}': {e}");
-                        shared.finish();
-                        if !started_playback && buffered_bytes > 0 {
-                            let _ = audio_tx.send(AudioCmd::PlayStream {
-                                shared: shared.clone(),
-                                title: title.clone(),
-                                artist: artist.clone(),
-                                cover_url: local_cover.clone(),
-                            });
+                    match client
+                        .get(&url)
+                        .header(reqwest::header::RANGE, format!("bytes={downloaded}-"))
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
+                            resp = r;
+                            continue;
                         }
-                        break;
+                        Ok(r) => {
+                            tracing::warn!(
+                                "Range resume unsupported or failed for '{url}': HTTP {}",
+                                r.status()
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!("Range resume request failed for '{url}': {e}");
+                        }
                     }
                 }
+
+                tracing::error!(
+                    "Media stream aborted prematurely for '{url}' at {downloaded}/{total_len:?}: {reason}"
+                );
+                shared.fail(reason);
+                if !started_playback && buffered_bytes > 0 {
+                    let _ = audio_tx.send(AudioCmd::PlayStream {
+                        shared: shared.clone(),
+                        title: title.clone(),
+                        artist: artist.clone(),
+                        cover_url: local_cover.clone(),
+                    });
+                }
+                break;
             }
         });
 
@@ -736,6 +818,7 @@ fn run_audio_thread(
 
     let mut controls: Option<MediaControls> = None;
     let mut sink: Option<Sink> = None;
+    let mut active_shared: Option<StreamShared> = None;
     let mut was_active = false;
     let mut current_vol: f32 = 1.0;
     let mut current_muted: bool = false;
@@ -876,6 +959,7 @@ fn run_audio_thread(
                                     new_sink.append(source);
                                     new_sink.play();
                                     sink = Some(new_sink);
+                                    active_shared = Some(shared.clone());
                                     was_active = true;
                                 }
                                 Err(e) => {
@@ -923,6 +1007,7 @@ fn run_audio_thread(
                     if let Some(old) = sink.take() {
                         old.stop();
                     }
+                    active_shared = None;
                     was_active = false;
                     current_title = None;
                     current_artist = None;
@@ -951,6 +1036,18 @@ fn run_audio_thread(
             if is_done {
                 sink = None;
                 was_active = false;
+                if let Some(shared_stream) = active_shared.take() {
+                    let (pushed, expected, err) = shared_stream.snapshot_status();
+                    if err.is_some() || expected.is_some_and(|e| pushed < e) {
+                        tracing::warn!(
+                            "Built-in playback stopped prematurely (pushed={pushed}, expected={expected:?}, error={err:?})"
+                        );
+                    } else {
+                        tracing::info!(
+                            "Built-in playback completed normally (pushed={pushed} bytes)"
+                        );
+                    }
+                }
                 current_title = None;
                 current_artist = None;
                 current_cover = None;
