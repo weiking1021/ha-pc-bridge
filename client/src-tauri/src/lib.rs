@@ -11,7 +11,8 @@ use mdns::MdnsDiscovery;
 use module_api::{ModuleContext, ModuleInfo, ModuleRegistry};
 use pairing::{PairingEvent, PairingManager, PairingStatus};
 use serde::Serialize;
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -231,15 +232,18 @@ async fn set_media_player_config(
     state: State<'_, Arc<AppState>>,
     mode: String,
     custom_command: String,
+    auto_resume_on_disconnect: Option<bool>,
 ) -> Result<AppSnapshot, String> {
     let normalized_mode = if mode == "custom" {
         "custom".to_string()
     } else {
         "built_in".to_string()
     };
+    let prev_resume = state.config.read().await.media_player.auto_resume_on_disconnect;
     let next_cfg = MediaPlayerConfig {
         mode: normalized_mode,
         custom_command: custom_command.trim().to_string(),
+        auto_resume_on_disconnect: auto_resume_on_disconnect.unwrap_or(prev_resume),
     };
     {
         let mut cfg = state.config.write().await;
@@ -318,9 +322,56 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+static LOG_FILE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+struct DualLogWriter;
+
+impl Write for DualLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(m) = LOG_FILE.get() {
+            if let Ok(mut f) = m.lock() {
+                let _ = f.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Some(m) = LOG_FILE.get() {
+            if let Ok(mut f) = m.lock() {
+                let _ = f.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn init_log_file(data_dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join("ha-pc-bridge.log");
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let _ = std::fs::write(&path, b"");
+        }
+    }
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = LOG_FILE.set(Mutex::new(file));
+        tracing::info!("File logging initialized at {}", path.display());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(|| DualLogWriter)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -351,6 +402,7 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .expect("failed to resolve app data dir");
+            init_log_file(&data_dir);
             let store = Arc::new(Store::new(data_dir).expect("failed to init store"));
             let initial_cfg = store.load_config();
             let initial_pairings = store.load_pairings();

@@ -201,6 +201,16 @@ function renderModules() {
               <input type="text" id="mp-custom-cmd" value="${escapeHtml(snapshot.media_player.custom_command)}" placeholder="${escapeHtml(t(l, "mediaCustomCmdPlaceholder"))}" style="width:100%;" />
               <p class="muted" style="margin:6px 0 0 0; font-size:0.8rem;">${escapeHtml(t(l, "mediaCustomCmdHint"))}</p>
             </div>
+            <div class="row" style="padding-top:4px;">
+              <div>
+                <div style="font-size:0.88rem; font-weight:500;">${escapeHtml(t(l, "mediaAutoResumeLabel"))}</div>
+                <p class="muted" style="margin:3px 0 0 0; font-size:0.8rem;">${escapeHtml(t(l, "mediaAutoResumeHint"))}</p>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="mp-auto-resume" ${snapshot.media_player.auto_resume_on_disconnect ? "checked" : ""} />
+                <span class="slider"></span>
+              </label>
+            </div>
             <div style="display:flex; align-items:center; gap:10px;">
               <button class="btn btn-primary" id="btn-save-mp">${t(l, "save")}</button>
               <span id="mp-saved-msg" class="muted" style="font-size:0.85rem; display:none; color:#6ee7b7;">${t(l, "savedMsg")}</span>
@@ -280,10 +290,12 @@ function renderModules() {
       document.getElementById("btn-save-mp")?.addEventListener("click", async () => {
         const modeEl = document.getElementById("mp-mode-select");
         const cmdEl = document.getElementById("mp-custom-cmd") as HTMLInputElement | null;
+        const resumeEl = document.getElementById("mp-auto-resume") as HTMLInputElement | null;
         if (!modeEl) return;
         snapshot = await invoke<AppSnapshot>("set_media_player_config", {
           mode: modeEl.dataset.value ?? "built_in",
           customCommand: cmdEl?.value ?? "",
+          autoResumeOnDisconnect: resumeEl?.checked ?? true,
         });
         renderModules();
         const savedEl = document.getElementById("mp-saved-msg");

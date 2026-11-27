@@ -9,6 +9,8 @@ use uuid::Uuid;
 pub struct MediaPlayerConfig {
     pub mode: String, // "built_in" | "custom"
     pub custom_command: String,
+    #[serde(default = "default_true")]
+    pub auto_resume_on_disconnect: bool,
 }
 
 impl Default for MediaPlayerConfig {
@@ -16,6 +18,7 @@ impl Default for MediaPlayerConfig {
         Self {
             mode: "built_in".to_string(),
             custom_command: String::new(),
+            auto_resume_on_disconnect: true,
         }
     }
 }

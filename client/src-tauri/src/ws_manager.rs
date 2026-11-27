@@ -250,12 +250,16 @@ impl WsManager {
         self.send_register_and_states(&mut write).await?;
 
         let mut bcast_rx = self.state_bcast_tx.subscribe();
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(10));
         ping_interval.tick().await;
+        let mut last_rx = tokio::time::Instant::now();
 
         loop {
             tokio::select! {
                 _ = ping_interval.tick() => {
+                    if last_rx.elapsed() > Duration::from_secs(25) {
+                        anyhow::bail!("WebSocket heartbeat timeout (no server frame for 25s)");
+                    }
                     write.send(Message::Ping(Vec::new().into())).await?;
                 }
                 _ = refresh_rx.recv() => {
@@ -273,6 +277,7 @@ impl WsManager {
                 msg = read.next() => {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
+                            last_rx = tokio::time::Instant::now();
                             if let Ok(frame) = serde_json::from_str::<IncomingFrame>(&text) {
                                 if frame.frame_type == "command" {
                                     if let (Some(key), Some(action)) = (frame.key, frame.action) {
@@ -288,10 +293,18 @@ impl WsManager {
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
+                            last_rx = tokio::time::Instant::now();
                             write.send(Message::Pong(payload)).await?;
                         }
-                        Some(Ok(Message::Close(_))) | None => {
-                            anyhow::bail!("WebSocket closed by server");
+                        Some(Ok(Message::Pong(_))) => {
+                            last_rx = tokio::time::Instant::now();
+                        }
+                        Some(Ok(Message::Close(frame))) => {
+                            tracing::info!("WebSocket closed cleanly by server: {frame:?}");
+                            return Ok(());
+                        }
+                        None => {
+                            anyhow::bail!("WebSocket stream ended unexpectedly without Close frame");
                         }
                         Some(Err(err)) => {
                             return Err(err.into());
