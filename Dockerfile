@@ -93,15 +93,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS export-windows
 COPY --from=windows /packages /
 
-# ---------------------------------------------------------------- Home Assistant component zip
+# ---------------------------------------------------------------- Home Assistant component zip (HACS zip_release compatible)
 FROM alpine:3.20 AS ha-component
-RUN apk add --no-cache zip jq
+RUN apk add --no-cache zip
 WORKDIR /ha
 COPY custom_components/pc_bridge ./custom_components/pc_bridge
 RUN find custom_components -name '__pycache__' -o -name '*.pyc' | xargs -r rm -rf \
- && version=$(jq -r '.version // "0.1.0"' custom_components/pc_bridge/manifest.json) \
  && mkdir -p /packages \
- && zip -rq "/packages/pc_bridge_${version}_ha_component.zip" custom_components/pc_bridge
+ && (cd custom_components/pc_bridge && zip -rq "/packages/pc_bridge_ha_component.zip" .)
 
 FROM scratch AS export-ha
 COPY --from=ha-component /packages /

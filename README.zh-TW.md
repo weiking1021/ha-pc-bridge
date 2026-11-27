@@ -23,7 +23,15 @@
 
 ### 1. 安裝 Home Assistant 整合
 
-1. 前往 [Releases](https://github.com/weiking1021/ha-pc-bridge/releases) 下載 `pc_bridge_<version>_ha_component.zip`，將裡面的 `custom_components/pc_bridge` 解壓縮至 Home Assistant 的 `config/custom_components/` 目錄（或直接複製本專案的 `custom_components/pc_bridge`）。
+**方式 A：透過 HACS（推薦）**
+
+1. 在 Home Assistant 中開啟 **HACS** → 右上角 **⋮** 選單 → **自訂儲存庫（Custom repositories）**。
+2. 貼上 `https://github.com/weiking1021/ha-pc-bridge`，類別選擇 **Integration（整合）**。
+3. 搜尋 **PC Bridge** 並安裝，完成後重新啟動 Home Assistant。
+
+**方式 B：手動安裝**
+
+1. 前往 [Releases](https://github.com/weiking1021/ha-pc-bridge/releases) 下載 `pc_bridge_ha_component.zip`，將壓縮檔內容解壓縮至 Home Assistant 的 `config/custom_components/pc_bridge/` 目錄（或直接複製本專案的 `custom_components/pc_bridge`）。
 2. 重新啟動 Home Assistant。
 
 ### 2. 安裝電腦端程式

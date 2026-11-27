@@ -1,7 +1,7 @@
 name: Release
 
 # A tag `v<version>` builds every package and puts them in a draft release (nothing is published before the draft
-# is published by hand). <version> is the version in client/src-tauri/Cargo.toml.
+# is published by hand). <version> is the version in client/src-tauri/Cargo.toml, the only place you set it.
 on:
   push:
     tags: ["v*"]
@@ -18,14 +18,21 @@ jobs:
         with:
           node-version: 22
 
-      - name: Verify tag matches Cargo.toml version
+      - name: Verify tag matches Cargo.toml and sync manifest.json
         run: |
-          cargo_version=$(cargo metadata --no-deps --format-version 1 --manifest-path client/src-tauri/Cargo.toml \
+          version=$(cargo metadata --no-deps --format-version 1 --manifest-path client/src-tauri/Cargo.toml \
             | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).packages[0].version")
-          if [ "v$cargo_version" != "$GITHUB_REF_NAME" ]; then
-            echo "The tag is $GITHUB_REF_NAME but client/src-tauri/Cargo.toml says version $cargo_version." >&2
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "The tag is $GITHUB_REF_NAME but client/src-tauri/Cargo.toml says version $version." >&2
             exit 1
           fi
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "custom_components/pc_bridge/manifest.json";
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            manifest.version = process.argv[1];
+            fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+          ' "$version"
 
       # Build Linux binary + .deb, Windows NSIS installer + portable zip, and Home Assistant component zip into out/.
       - name: Build packages

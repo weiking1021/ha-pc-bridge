@@ -23,7 +23,15 @@ A cross-platform desktop client and [Home Assistant](https://www.home-assistant.
 
 ### 1. Home Assistant Integration
 
-1. Download `pc_bridge_<version>_ha_component.zip` from [Releases](https://github.com/weiking1021/ha-pc-bridge/releases) and extract `custom_components/pc_bridge` into your Home Assistant `config/custom_components/` directory (or copy `custom_components/pc_bridge` directly from this repository).
+**Option A: HACS (Recommended)**
+
+1. Open **HACS** in Home Assistant → **⋮** (top-right menu) → **Custom repositories**.
+2. Add `https://github.com/weiking1021/ha-pc-bridge` with category **Integration**.
+3. Search for **PC Bridge**, install it, and restart Home Assistant.
+
+**Option B: Manual**
+
+1. Download `pc_bridge_ha_component.zip` from [Releases](https://github.com/weiking1021/ha-pc-bridge/releases) and extract its contents into `config/custom_components/pc_bridge/` (or copy `custom_components/pc_bridge` directly from this repository).
 2. Restart Home Assistant.
 
 ### 2. PC Client
