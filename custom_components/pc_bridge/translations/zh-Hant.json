@@ -1,0 +1,85 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "zeroconf_confirm": {
+        "title": "與 {name} 配對",
+        "description": "請輸入 **{name}**（{host}）畫面上顯示的 4 位數配對碼。",
+        "data": {
+          "pin": "4 位數配對碼"
+        }
+      },
+      "user": {
+        "title": "手動連線 PC Bridge",
+        "description": "輸入電腦的 IP、配對連接埠，以及電腦畫面上顯示的 4 位數配對碼。",
+        "data": {
+          "host": "主機 / IP",
+          "port": "配對連接埠",
+          "pin": "4 位數配對碼",
+          "device_name": "裝置名稱（選填）"
+        }
+      }
+    },
+    "error": {
+      "invalid_pin_format": "請輸入 4 位數字配對碼。",
+      "invalid_pin": "配對碼不正確。",
+      "not_pairing": "電腦目前未處於等待配對狀態。",
+      "too_many_attempts": "嘗試次數過多，請在電腦端重新啟動配對。",
+      "cannot_connect": "無法連線到電腦。",
+      "invalid_response": "電腦回傳了無效的回應。"
+    },
+    "abort": {
+      "already_configured": "這台電腦已經完成配對。",
+      "not_pairing": "這台電腦目前未處於配對模式。",
+      "missing_device_id": "探索到的裝置缺少裝置識別碼。"
+    }
+  },
+  "services": {
+    "send_notification": {
+      "name": "發送電腦通知（支援圖片）",
+      "description": "發送桌面通知到已配對的電腦，可選擇夾帶圖片網址或 /local/ 路徑。",
+      "fields": {
+        "entity_id": {
+          "name": "目標電腦通知實體",
+          "description": "要接收通知的電腦 notify 實體。"
+        },
+        "title": {
+          "name": "標題",
+          "description": "選填的通知標題。"
+        },
+        "message": {
+          "name": "訊息內容",
+          "description": "通知內文。"
+        },
+        "image": {
+          "name": "圖片網址或 /local/ 路徑",
+          "description": "選填的圖片 URL（https://...）或 HA 本地路徑（/local/photo.jpg）。"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "online": { "name": "連線狀態" },
+      "active": { "name": "電腦使用中" },
+      "battery_charging": { "name": "電池充電中" },
+      "screen_locked": { "name": "螢幕鎖定狀態" }
+    },
+    "sensor": {
+      "battery_level": { "name": "電池電量" },
+      "idle_time": { "name": "閒置時間" }
+    },
+    "button": {
+      "lock_screen": { "name": "鎖定螢幕" },
+      "sleep": { "name": "睡眠" },
+      "reboot": { "name": "重新啟動" },
+      "shutdown": { "name": "關機" }
+    },
+    "media_player": {
+      "media": { "name": "媒體播放器" }
+    },
+    "notify": {
+      "notify": { "name": "桌面通知" }
+    }
+  }
+}

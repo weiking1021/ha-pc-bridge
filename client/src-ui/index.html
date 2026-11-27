@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HA PC Bridge</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 9.5L12 3l9 6.5" />
+              <rect x="4" y="10" width="16" height="9" rx="2" />
+              <path d="M9 22h6" />
+              <path d="M12 19v3" />
+            </svg>
+          </div>
+          <span class="brand-name">HA PC Bridge</span>
+        </div>
+
+        <nav class="segmented-nav" aria-label="Primary Navigation">
+          <button class="nav-pill active" data-tab="modules" id="tab-modules"></button>
+          <button class="nav-pill" data-tab="pairing" id="tab-pairing"></button>
+          <button class="nav-pill" data-tab="settings" id="tab-settings"></button>
+        </nav>
+
+        <div class="conn-pill" id="header-conn-pill">
+          <span class="conn-dot"></span>
+          <span id="header-conn-text">...</span>
+        </div>
+      </header>
+
+      <main class="content">
+        <section id="panel-modules" class="panel active"></section>
+        <section id="panel-pairing" class="panel"></section>
+        <section id="panel-settings" class="panel"></section>
+      </main>
+    </div>
+
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>

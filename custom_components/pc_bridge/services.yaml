@@ -1,0 +1,21 @@
+send_notification:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          domain: notify
+          integration: pc_bridge
+    message:
+      required: true
+      selector:
+        text:
+          multiline: true
+    title:
+      required: false
+      selector:
+        text:
+    image:
+      required: false
+      selector:
+        text:

@@ -1,0 +1,85 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "zeroconf_confirm": {
+        "title": "Pair with {name}",
+        "description": "Enter the 4-digit pairing code displayed on **{name}** ({host}).",
+        "data": {
+          "pin": "4-Digit Pairing Code"
+        }
+      },
+      "user": {
+        "title": "Connect PC Bridge Manually",
+        "description": "Enter the PC IP, pairing port, and the 4-digit pairing code shown on the PC.",
+        "data": {
+          "host": "Host / IP",
+          "port": "Pairing Port",
+          "pin": "4-Digit Pairing Code",
+          "device_name": "Device Name (Optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_pin_format": "Please enter a 4-digit numeric code.",
+      "invalid_pin": "Pairing code does not match.",
+      "not_pairing": "The PC is not currently waiting for pairing.",
+      "too_many_attempts": "Too many failed attempts. Please restart pairing on the PC.",
+      "cannot_connect": "Failed to connect to the PC.",
+      "invalid_response": "Unexpected response from the PC."
+    },
+    "abort": {
+      "already_configured": "This PC is already paired.",
+      "not_pairing": "This PC is not currently in pairing mode.",
+      "missing_device_id": "Discovered device did not provide a device ID."
+    }
+  },
+  "services": {
+    "send_notification": {
+      "name": "Send Notification (with Image)",
+      "description": "Send a desktop notification with an optional image URL or /local/ path to a paired PC.",
+      "fields": {
+        "entity_id": {
+          "name": "Target PC Notification Entity",
+          "description": "The notify entity of the paired PC."
+        },
+        "title": {
+          "name": "Title",
+          "description": "Optional notification title."
+        },
+        "message": {
+          "name": "Message",
+          "description": "Notification body text."
+        },
+        "image": {
+          "name": "Image URL or /local/ path",
+          "description": "Optional image URL (https://...) or Home Assistant path (/local/photo.jpg)."
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "online": { "name": "Online" },
+      "active": { "name": "PC Active" },
+      "battery_charging": { "name": "Battery Charging" },
+      "screen_locked": { "name": "Screen Locked" }
+    },
+    "sensor": {
+      "battery_level": { "name": "Battery Level" },
+      "idle_time": { "name": "Idle Time" }
+    },
+    "button": {
+      "lock_screen": { "name": "Lock Screen" },
+      "sleep": { "name": "Sleep" },
+      "reboot": { "name": "Reboot" },
+      "shutdown": { "name": "Shutdown" }
+    },
+    "media_player": {
+      "media": { "name": "Media Player" }
+    },
+    "notify": {
+      "notify": { "name": "Notification" }
+    }
+  }
+}

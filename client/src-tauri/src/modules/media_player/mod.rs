@@ -1,0 +1,1147 @@
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "windows")]
+mod windows;
+
+use crate::config::MediaPlayerConfig;
+use crate::module_api::{EntityDecl, EntityState, ModuleContext, PcModule};
+use async_trait::async_trait;
+use rodio::{Decoder, OutputStream, Sink};
+use serde_json::{Value, json};
+use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig};
+use std::collections::VecDeque;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex, mpsc as std_mpsc};
+use std::time::Duration;
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, RwLock};
+
+const PREFIX_CACHE_BYTES: usize = 256 * 1024;
+const MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+fn current_os_volume() -> Option<(f64, bool)> {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::get_volume_state();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return linux::get_volume_state();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+struct StreamInner {
+    buf_start: u64,
+    buf: VecDeque<u8>,
+    prefix: Vec<u8>,
+    total_pushed: u64,
+    pos: u64,
+    eof: bool,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct StreamShared {
+    lock: Arc<StdMutex<StreamInner>>,
+    cvar: Arc<Condvar>,
+}
+
+impl StreamShared {
+    fn new() -> Self {
+        Self {
+            lock: Arc::new(StdMutex::new(StreamInner {
+                buf_start: 0,
+                buf: VecDeque::with_capacity(64 * 1024),
+                prefix: Vec::new(),
+                total_pushed: 0,
+                pos: 0,
+                eof: false,
+                closed: false,
+            })),
+            cvar: Arc::new(Condvar::new()),
+        }
+    }
+
+    fn push_chunk(&self, chunk: &[u8]) -> bool {
+        let mut inner = self.lock.lock().unwrap();
+        while !inner.closed && inner.buf.len() >= MAX_BUFFER_BYTES {
+            inner = self.cvar.wait(inner).unwrap();
+        }
+        if inner.closed {
+            return false;
+        }
+        if inner.prefix.len() < PREFIX_CACHE_BYTES {
+            let need = PREFIX_CACHE_BYTES - inner.prefix.len();
+            let take = need.min(chunk.len());
+            inner.prefix.extend_from_slice(&chunk[..take]);
+        }
+        inner.buf.extend(chunk);
+        inner.total_pushed += chunk.len() as u64;
+        self.cvar.notify_all();
+        true
+    }
+
+    fn finish(&self) {
+        let mut inner = self.lock.lock().unwrap();
+        inner.eof = true;
+        self.cvar.notify_all();
+    }
+
+    fn close(&self) {
+        let mut inner = self.lock.lock().unwrap();
+        inner.closed = true;
+        self.cvar.notify_all();
+    }
+}
+
+struct StreamingAudioReader {
+    shared: StreamShared,
+}
+
+impl Read for StreamingAudioReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut inner = self.shared.lock.lock().unwrap();
+        loop {
+            if inner.closed {
+                return Ok(0);
+            }
+            if inner.pos < inner.buf_start {
+                let p = inner.pos as usize;
+                if p < inner.prefix.len() {
+                    let avail = inner.prefix.len() - p;
+                    let n = avail.min(out.len());
+                    out[..n].copy_from_slice(&inner.prefix[p..p + n]);
+                    inner.pos += n as u64;
+                    return Ok(n);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "seeked past discarded stream prefix",
+                ));
+            }
+
+            let rel = (inner.pos - inner.buf_start) as usize;
+            if rel < inner.buf.len() {
+                let avail = inner.buf.len() - rel;
+                let n = avail.min(out.len());
+                for (i, dst) in out[..n].iter_mut().enumerate() {
+                    *dst = inner.buf[rel + i];
+                }
+                inner.pos += n as u64;
+
+                if inner.pos >= PREFIX_CACHE_BYTES as u64 && inner.pos > inner.buf_start {
+                    let drop_count = (inner.pos - inner.buf_start) as usize;
+                    let actual_drop = drop_count.min(inner.buf.len());
+                    inner.buf.drain(..actual_drop);
+                    inner.buf_start += actual_drop as u64;
+                    self.shared.cvar.notify_all();
+                }
+                return Ok(n);
+            }
+
+            if inner.eof {
+                return Ok(0);
+            }
+
+            inner = self.shared.cvar.wait(inner).unwrap();
+        }
+    }
+}
+
+impl Seek for StreamingAudioReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let mut inner = self.shared.lock.lock().unwrap();
+        let max_pos = inner.buf_start + inner.buf.len() as u64;
+        let target: i64 = match pos {
+            SeekFrom::Start(p) => p as i64,
+            SeekFrom::Current(delta) => (inner.pos as i64).saturating_add(delta),
+            SeekFrom::End(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "cannot seek from end of live stream",
+                ));
+            }
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "negative seek position",
+            ));
+        }
+        let target_u64 = target as u64;
+        let in_buf = target_u64 >= inner.buf_start && target_u64 <= max_pos;
+        let in_prefix = (target_u64 as usize) < inner.prefix.len();
+        if target_u64 <= max_pos && (in_buf || in_prefix) {
+            inner.pos = target_u64;
+            Ok(target_u64)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot seek outside buffered stream range",
+            ))
+        }
+    }
+}
+
+enum AudioCmd {
+    InitOsControls { hwnd: Option<isize> },
+    PlayStream {
+        shared: StreamShared,
+        title: Option<String>,
+        artist: Option<String>,
+        cover_url: Option<String>,
+    },
+    UpdateOsMeta {
+        state: String,
+        title: Option<String>,
+        artist: Option<String>,
+        cover_url: Option<String>,
+    },
+    Pause,
+    Resume,
+    Stop,
+    SetVolume(f32),
+    SetMute(bool),
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeStatus {
+    state: String, // "idle" | "playing" | "paused"
+    media_title: Option<String>,
+    media_artist: Option<String>,
+    media_image_url: Option<String>,
+    volume_level: f64,
+    is_volume_muted: bool,
+}
+
+impl Default for RuntimeStatus {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            media_title: None,
+            media_artist: None,
+            media_image_url: None,
+            volume_level: 1.0,
+            is_volume_muted: false,
+        }
+    }
+}
+
+fn build_entity_state(rt: &RuntimeStatus) -> EntityState {
+    let mut attrs = serde_json::Map::new();
+    if let Some(ref t) = rt.media_title {
+        attrs.insert("media_title".to_string(), json!(t));
+    }
+    if let Some(ref a) = rt.media_artist {
+        attrs.insert("media_artist".to_string(), json!(a));
+    }
+    if let Some(ref img) = rt.media_image_url {
+        attrs.insert("entity_picture".to_string(), json!(img));
+    }
+    attrs.insert("volume_level".to_string(), json!(rt.volume_level));
+    attrs.insert("is_volume_muted".to_string(), json!(rt.is_volume_muted));
+    EntityState {
+        key: "media".to_string(),
+        state: json!(rt.state),
+        attributes: Some(Value::Object(attrs)),
+    }
+}
+
+pub struct MediaPlayerModule {
+    config: Arc<RwLock<MediaPlayerConfig>>,
+    ctx: Arc<RwLock<Option<ModuleContext>>>,
+    runtime: Arc<RwLock<RuntimeStatus>>,
+    audio_tx: std_mpsc::Sender<AudioCmd>,
+    active_stream: Arc<Mutex<Option<StreamShared>>>,
+    custom_child: Arc<Mutex<Option<Child>>>,
+    play_gen: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+}
+
+impl MediaPlayerModule {
+    pub fn new(initial_config: MediaPlayerConfig) -> Self {
+        let runtime = Arc::new(RwLock::new(RuntimeStatus::default()));
+        let ctx: Arc<RwLock<Option<ModuleContext>>> = Arc::new(RwLock::new(None));
+        let (audio_tx, audio_rx) = std_mpsc::channel::<AudioCmd>();
+
+        let rt_clone = Arc::clone(&runtime);
+        let ctx_clone = Arc::clone(&ctx);
+        let tx_clone = audio_tx.clone();
+        std::thread::Builder::new()
+            .name("ha-pc-bridge-audio".to_string())
+            .spawn(move || run_audio_thread(audio_rx, tx_clone, rt_clone, ctx_clone))
+            .expect("failed to spawn audio playback thread");
+
+        Self {
+            config: Arc::new(RwLock::new(initial_config)),
+            ctx,
+            runtime,
+            audio_tx,
+            active_stream: Arc::new(Mutex::new(None)),
+            custom_child: Arc::new(Mutex::new(None)),
+            play_gen: Arc::new(AtomicU64::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_window_handle(&self, hwnd: isize) {
+        let _ = self
+            .audio_tx
+            .send(AudioCmd::InitOsControls { hwnd: Some(hwnd) });
+    }
+
+    pub fn init_os_controls(&self, hwnd: Option<isize>) {
+        let _ = self.audio_tx.send(AudioCmd::InitOsControls { hwnd });
+    }
+
+    pub async fn update_config(&self, cfg: MediaPlayerConfig) {
+        *self.config.write().await = cfg;
+    }
+
+    async fn emit_runtime(
+        &self,
+        state: &str,
+        title: Option<String>,
+        artist: Option<String>,
+        cover_url: Option<String>,
+    ) {
+        let snapshot_rt = {
+            let mut rt = self.runtime.write().await;
+            rt.state = state.to_string();
+            rt.media_title = title.clone();
+            rt.media_artist = artist.clone();
+            rt.media_image_url = cover_url.clone();
+            rt.clone()
+        };
+        let _ = self.audio_tx.send(AudioCmd::UpdateOsMeta {
+            state: state.to_string(),
+            title,
+            artist,
+            cover_url,
+        });
+        if let Some(c) = self.ctx.read().await.as_ref() {
+            c.emit_state(build_entity_state(&snapshot_rt)).await;
+        }
+    }
+
+    async fn kill_custom_child(&self) {
+        let mut guard = self.custom_child.lock().await;
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill().await;
+        }
+    }
+
+    async fn close_active_stream(&self) {
+        let mut guard = self.active_stream.lock().await;
+        if let Some(stream) = guard.take() {
+            stream.close();
+        }
+    }
+
+    async fn stop_all_players(&self) {
+        self.play_gen.fetch_add(1, Ordering::SeqCst);
+        self.close_active_stream().await;
+        let _ = self.audio_tx.send(AudioCmd::Stop);
+        self.kill_custom_child().await;
+        self.emit_runtime("idle", None, None, None).await;
+    }
+
+    async fn play_media(&self, data: &Value) -> anyhow::Result<()> {
+        let url = data
+            .get("media_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing media_id"))?
+            .to_string();
+
+        let extra = data.get("extra");
+        let title = extra
+            .and_then(|e| e.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| infer_title_from_url(&url));
+
+        let artist = extra
+            .and_then(|e| e.get("artist"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let cover_url = extra
+            .and_then(|e| e.get("thumb").or_else(|| e.get("thumbnail")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let cfg = self.config.read().await.clone();
+        let play_id = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.close_active_stream().await;
+        let _ = self.audio_tx.send(AudioCmd::Stop);
+        self.kill_custom_child().await;
+
+        if cfg.mode == "custom" && !cfg.custom_command.trim().is_empty() {
+            return self
+                .launch_custom_player(&cfg.custom_command, &url, title, artist, cover_url, play_id)
+                .await;
+        }
+
+        // Built-in simple audio player: stream HTTP chunks into rodio via StreamingAudioReader.
+        let shared = StreamShared::new();
+        *self.active_stream.lock().await = Some(shared.clone());
+
+        let audio_tx = self.audio_tx.clone();
+        let play_gen = Arc::clone(&self.play_gen);
+        let ctx = Arc::clone(&self.ctx);
+        let runtime = Arc::clone(&self.runtime);
+
+        tokio::spawn(async move {
+            tracing::info!("Built-in player streaming: {url}");
+            let client = match reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!("Failed to build HTTP client: {e}");
+                    shared.close();
+                    return;
+                }
+            };
+
+            let mut resp = match client.get(&url).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("Failed to connect to media URL '{url}': {e}");
+                    shared.close();
+                    return;
+                }
+            };
+
+            if !resp.status().is_success() {
+                tracing::warn!("Media URL '{url}' returned HTTP {}", resp.status());
+                shared.close();
+                return;
+            }
+
+            if play_gen.load(Ordering::SeqCst) != play_id {
+                shared.close();
+                return;
+            }
+
+            let snapshot_rt = {
+                let mut rt = runtime.write().await;
+                rt.state = "playing".to_string();
+                rt.media_title = title.clone();
+                rt.media_artist = artist.clone();
+                rt.media_image_url = cover_url.clone();
+                rt.clone()
+            };
+            if let Some(c) = ctx.read().await.as_ref() {
+                c.emit_state(build_entity_state(&snapshot_rt)).await;
+            }
+
+            let local_cover = match cover_url {
+                Some(ref u) => download_cover_to_temp(&client, u).await.or_else(|| Some(u.clone())),
+                None => None,
+            };
+
+            const PREBUFFER_BYTES: usize = 64 * 1024;
+            let mut started_playback = false;
+            let mut buffered_bytes: usize = 0;
+
+            loop {
+                if play_gen.load(Ordering::SeqCst) != play_id {
+                    shared.close();
+                    break;
+                }
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        buffered_bytes = buffered_bytes.saturating_add(chunk.len());
+                        let shared_for_push = shared.clone();
+                        let ok = tokio::task::spawn_blocking(move || {
+                            shared_for_push.push_chunk(&chunk)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !ok {
+                            break;
+                        }
+                        if !started_playback && buffered_bytes >= PREBUFFER_BYTES {
+                            started_playback = true;
+                            let _ = audio_tx.send(AudioCmd::PlayStream {
+                                shared: shared.clone(),
+                                title: title.clone(),
+                                artist: artist.clone(),
+                                cover_url: local_cover.clone(),
+                            });
+                        }
+                    }
+                    Ok(None) => {
+                        shared.finish();
+                        if !started_playback && buffered_bytes > 0 {
+                            let _ = audio_tx.send(AudioCmd::PlayStream {
+                                shared: shared.clone(),
+                                title: title.clone(),
+                                artist: artist.clone(),
+                                cover_url: local_cover.clone(),
+                            });
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Stream read ended for '{url}': {e}");
+                        shared.finish();
+                        if !started_playback && buffered_bytes > 0 {
+                            let _ = audio_tx.send(AudioCmd::PlayStream {
+                                shared: shared.clone(),
+                                title: title.clone(),
+                                artist: artist.clone(),
+                                cover_url: local_cover.clone(),
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn launch_custom_player(
+        &self,
+        template: &str,
+        url: &str,
+        title: Option<String>,
+        artist: Option<String>,
+        cover_url: Option<String>,
+        play_id: u64,
+    ) -> anyhow::Result<()> {
+        let parts = build_custom_command_args(template, url);
+        let Some((program, args)) = parts.split_first() else {
+            anyhow::bail!("Custom player command is empty");
+        };
+
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("Failed to launch custom player '{program}': {e}"))?;
+
+        *self.custom_child.lock().await = Some(child);
+        self.emit_runtime("playing", title, artist, cover_url).await;
+
+        let custom_child = Arc::clone(&self.custom_child);
+        let play_gen = Arc::clone(&self.play_gen);
+        let runtime = Arc::clone(&self.runtime);
+        let ctx = Arc::clone(&self.ctx);
+        let audio_tx = self.audio_tx.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if play_gen.load(Ordering::SeqCst) != play_id {
+                    break;
+                }
+                let finished = {
+                    let mut guard = custom_child.lock().await;
+                    match guard.as_mut() {
+                        Some(child) => match child.try_wait() {
+                            Ok(Some(_)) | Err(_) => {
+                                *guard = None;
+                                true
+                            }
+                            Ok(None) => false,
+                        },
+                        None => true,
+                    }
+                };
+                if finished {
+                    if play_gen.load(Ordering::SeqCst) == play_id {
+                        let snapshot_rt = {
+                            let mut rt = runtime.write().await;
+                            rt.state = "idle".to_string();
+                            rt.media_title = None;
+                            rt.media_artist = None;
+                            rt.media_image_url = None;
+                            rt.clone()
+                        };
+                        let _ = audio_tx.send(AudioCmd::UpdateOsMeta {
+                            state: "idle".to_string(),
+                            title: None,
+                            artist: None,
+                            cover_url: None,
+                        });
+                        if let Some(c) = ctx.read().await.as_ref() {
+                            c.emit_state(build_entity_state(&snapshot_rt)).await;
+                        }
+                    }
+                    break;
+                }
+            }
+        });
+
+        Ok(())
+    }
+}
+
+async fn download_cover_to_temp(client: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    // Convert any format (including YouTube WebP) into JPEG so Windows SMTC displays it reliably.
+    let path = std::env::temp_dir().join("ha_pc_bridge_cover.jpg");
+    let path_clone = path.clone();
+    let converted = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let img = image::load_from_memory(&bytes)?;
+        img.to_rgb8()
+            .save_with_format(&path_clone, image::ImageFormat::Jpeg)?;
+        Ok(())
+    })
+    .await
+    .ok()?
+    .is_ok();
+    if !converted {
+        return None;
+    }
+    Some(format!("file://{}", path.display()))
+}
+
+fn infer_title_from_url(url: &str) -> Option<String> {
+    let without_query = url.split('?').next().unwrap_or(url);
+    let last = without_query.rsplit('/').next().unwrap_or("");
+    if last.is_empty() {
+        None
+    } else {
+        Some(last.to_string())
+    }
+}
+
+fn build_custom_command_args(template: &str, url: &str) -> Vec<String> {
+    let raw_parts = split_command_line(template);
+    if raw_parts.is_empty() {
+        return Vec::new();
+    }
+    let mut replaced = false;
+    let mut out = Vec::with_capacity(raw_parts.len() + 1);
+    for part in raw_parts {
+        if part.contains("{url}") {
+            replaced = true;
+            out.push(part.replace("{url}", url));
+        } else {
+            out.push(part);
+        }
+    }
+    if !replaced {
+        out.push(url.to_string());
+    }
+    out
+}
+
+fn split_command_line(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    for c in input.trim().chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            ch if ch.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            ch => {
+                current.push(ch);
+            }
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+fn update_souvlaki(
+    controls: &mut Option<MediaControls>,
+    state: &str,
+    title: Option<&str>,
+    artist: Option<&str>,
+    cover_url: Option<&str>,
+) {
+    let Some(ctrl) = controls.as_mut() else {
+        return;
+    };
+    let playback = match state {
+        "playing" => MediaPlayback::Playing { progress: None },
+        "paused" => MediaPlayback::Paused { progress: None },
+        _ => MediaPlayback::Stopped,
+    };
+    let _ = ctrl.set_playback(playback);
+    if state == "idle" {
+        if let Err(e) = ctrl.set_metadata(MediaMetadata {
+            title: None,
+            artist: None,
+            album: None,
+            cover_url: None,
+            ..Default::default()
+        }) {
+            tracing::warn!("SMTC clear metadata failed: {e:?}");
+        }
+    } else if let Err(e) = ctrl.set_metadata(MediaMetadata {
+        title,
+        artist,
+        album: Some("Home Assistant"),
+        cover_url,
+        ..Default::default()
+    }) {
+        tracing::warn!("SMTC set_metadata failed: {e:?}");
+    }
+}
+
+fn run_audio_thread(
+    rx: std_mpsc::Receiver<AudioCmd>,
+    self_tx: std_mpsc::Sender<AudioCmd>,
+    runtime: Arc<RwLock<RuntimeStatus>>,
+    ctx: Arc<RwLock<Option<ModuleContext>>>,
+) {
+    let audio_out = OutputStream::try_default();
+    if audio_out.is_err() {
+        tracing::warn!("No audio output device available for built-in media player");
+    }
+    let handle = audio_out.as_ref().ok().map(|(_, h)| h);
+
+    let mut controls: Option<MediaControls> = None;
+    let mut sink: Option<Sink> = None;
+    let mut was_active = false;
+    let mut current_vol: f32 = 1.0;
+    let mut current_muted: bool = false;
+    let mut current_title: Option<String> = None;
+    let mut current_artist: Option<String> = None;
+    let mut current_cover: Option<String> = None;
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(cmd) => match cmd {
+                AudioCmd::InitOsControls { hwnd } => {
+                    if controls.is_none() {
+                        let cfg = PlatformConfig {
+                            dbus_name: "ha_pc_bridge",
+                            display_name: "HA PC Bridge",
+                            hwnd: hwnd.map(|h| h as *mut std::ffi::c_void),
+                        };
+                        match MediaControls::new(cfg) {
+                            Ok(mut ctrl) => {
+                                let tx_ev = self_tx.clone();
+                                let rt_ev = Arc::clone(&runtime);
+                                let ctx_ev = Arc::clone(&ctx);
+                                let _ = ctrl.attach(move |event: MediaControlEvent| match event {
+                                    MediaControlEvent::Play => {
+                                        let _ = tx_ev.send(AudioCmd::Resume);
+                                        if let Ok(mut rt) = rt_ev.try_write() {
+                                            rt.state = "playing".to_string();
+                                            let _ = tx_ev.send(AudioCmd::UpdateOsMeta {
+                                                state: "playing".to_string(),
+                                                title: rt.media_title.clone(),
+                                                artist: rt.media_artist.clone(),
+                                                cover_url: rt.media_image_url.clone(),
+                                            });
+                                            if let Ok(g) = ctx_ev.try_read() {
+                                                if let Some(c) = g.as_ref() {
+                                                    c.try_emit_state(build_entity_state(&rt));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    MediaControlEvent::Pause => {
+                                        let _ = tx_ev.send(AudioCmd::Pause);
+                                        if let Ok(mut rt) = rt_ev.try_write() {
+                                            rt.state = "paused".to_string();
+                                            let _ = tx_ev.send(AudioCmd::UpdateOsMeta {
+                                                state: "paused".to_string(),
+                                                title: rt.media_title.clone(),
+                                                artist: rt.media_artist.clone(),
+                                                cover_url: rt.media_image_url.clone(),
+                                            });
+                                            if let Ok(g) = ctx_ev.try_read() {
+                                                if let Some(c) = g.as_ref() {
+                                                    c.try_emit_state(build_entity_state(&rt));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    MediaControlEvent::Toggle => {
+                                        if let Ok(mut rt) = rt_ev.try_write() {
+                                            let next = if rt.state == "playing" {
+                                                let _ = tx_ev.send(AudioCmd::Pause);
+                                                "paused"
+                                            } else {
+                                                let _ = tx_ev.send(AudioCmd::Resume);
+                                                "playing"
+                                            };
+                                            rt.state = next.to_string();
+                                            let _ = tx_ev.send(AudioCmd::UpdateOsMeta {
+                                                state: next.to_string(),
+                                                title: rt.media_title.clone(),
+                                                artist: rt.media_artist.clone(),
+                                                cover_url: rt.media_image_url.clone(),
+                                            });
+                                            if let Ok(g) = ctx_ev.try_read() {
+                                                if let Some(c) = g.as_ref() {
+                                                    c.try_emit_state(build_entity_state(&rt));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    MediaControlEvent::Stop => {
+                                        let _ = tx_ev.send(AudioCmd::Stop);
+                                        if let Ok(mut rt) = rt_ev.try_write() {
+                                            rt.state = "idle".to_string();
+                                            rt.media_title = None;
+                                            rt.media_artist = None;
+                                            rt.media_image_url = None;
+                                            let _ = tx_ev.send(AudioCmd::UpdateOsMeta {
+                                                state: "idle".to_string(),
+                                                title: None,
+                                                artist: None,
+                                                cover_url: None,
+                                            });
+                                            if let Ok(g) = ctx_ev.try_read() {
+                                                if let Some(c) = g.as_ref() {
+                                                    c.try_emit_state(build_entity_state(&rt));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                });
+                                controls = Some(ctrl);
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to initialize OS MediaControls: {e:?}");
+                            }
+                        }
+                    }
+                }
+                AudioCmd::PlayStream {
+                    shared,
+                    title,
+                    artist,
+                    cover_url,
+                } => {
+                    if let Some(old) = sink.take() {
+                        old.stop();
+                    }
+                    current_title = title;
+                    current_artist = artist;
+                    current_cover = cover_url;
+                    update_souvlaki(
+                        &mut controls,
+                        "playing",
+                        current_title.as_deref(),
+                        current_artist.as_deref(),
+                        current_cover.as_deref(),
+                    );
+                    if let Some(h) = handle {
+                        let reader = StreamingAudioReader {
+                            shared: shared.clone(),
+                        };
+                        match Decoder::new(reader) {
+                            Ok(source) => match Sink::try_new(h) {
+                                Ok(new_sink) => {
+                                    new_sink.set_volume(if current_muted { 0.0 } else { current_vol });
+                                    new_sink.append(source);
+                                    new_sink.play();
+                                    sink = Some(new_sink);
+                                    was_active = true;
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Failed to create rodio sink: {e}");
+                                    shared.close();
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!("Failed to decode audio stream: {e}");
+                                shared.close();
+                            }
+                        }
+                    } else {
+                        shared.close();
+                    }
+                }
+                AudioCmd::UpdateOsMeta {
+                    state,
+                    title,
+                    artist,
+                    cover_url,
+                } => {
+                    current_title = title;
+                    current_artist = artist;
+                    current_cover = cover_url;
+                    update_souvlaki(
+                        &mut controls,
+                        &state,
+                        current_title.as_deref(),
+                        current_artist.as_deref(),
+                        current_cover.as_deref(),
+                    );
+                }
+                AudioCmd::Pause => {
+                    if let Some(ref s) = sink {
+                        s.pause();
+                    }
+                }
+                AudioCmd::Resume => {
+                    if let Some(ref s) = sink {
+                        s.play();
+                    }
+                }
+                AudioCmd::Stop => {
+                    if let Some(old) = sink.take() {
+                        old.stop();
+                    }
+                    was_active = false;
+                    current_title = None;
+                    current_artist = None;
+                    current_cover = None;
+                    update_souvlaki(&mut controls, "idle", None, None, None);
+                }
+                AudioCmd::SetVolume(v) => {
+                    current_vol = v.clamp(0.0, 1.0);
+                    if let Some(ref s) = sink {
+                        s.set_volume(if current_muted { 0.0 } else { current_vol });
+                    }
+                }
+                AudioCmd::SetMute(m) => {
+                    current_muted = m;
+                    if let Some(ref s) = sink {
+                        s.set_volume(if current_muted { 0.0 } else { current_vol });
+                    }
+                }
+            },
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if was_active {
+            let is_done = sink.as_ref().map(|s| s.empty()).unwrap_or(true);
+            if is_done {
+                sink = None;
+                was_active = false;
+                current_title = None;
+                current_artist = None;
+                current_cover = None;
+                update_souvlaki(&mut controls, "idle", None, None, None);
+                if let Ok(mut rt) = runtime.try_write() {
+                    rt.state = "idle".to_string();
+                    rt.media_title = None;
+                    rt.media_artist = None;
+                    rt.media_image_url = None;
+                    if let Ok(guard) = ctx.try_read() {
+                        if let Some(c) = guard.as_ref() {
+                            c.try_emit_state(build_entity_state(&rt));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl PcModule for MediaPlayerModule {
+    fn id(&self) -> &'static str {
+        "media_player"
+    }
+
+    fn name(&self) -> &'static str {
+        "Media Player"
+    }
+
+    fn description(&self) -> &'static str {
+        "Control media playback and system volume from Home Assistant."
+    }
+
+    fn is_supported(&self) -> bool {
+        cfg!(any(target_os = "windows", target_os = "linux"))
+    }
+
+    fn manifest(&self) -> Vec<EntityDecl> {
+        vec![EntityDecl {
+            key: "media".to_string(),
+            platform: "media_player".to_string(),
+            name: None,
+            device_class: None,
+            entity_category: None,
+            unit_of_measurement: None,
+            state_class: None,
+            icon: Some("mdi:play-pause".to_string()),
+            features: Some(vec![
+                "play".to_string(),
+                "pause".to_string(),
+                "stop".to_string(),
+                "next".to_string(),
+                "previous".to_string(),
+                "volume_set".to_string(),
+                "volume_mute".to_string(),
+                "play_media".to_string(),
+                "browse_media".to_string(),
+            ]),
+            min: None,
+            max: None,
+            step: None,
+        }]
+    }
+
+    async fn start(&self, ctx: ModuleContext) {
+        *self.ctx.write().await = Some(ctx.clone());
+        self.running.store(true, Ordering::SeqCst);
+
+        // Emit initial state with built-in player's own independent volume & mute state
+        let init_rt = self.runtime.read().await.clone();
+        let _ = self.audio_tx.send(AudioCmd::SetVolume(init_rt.volume_level as f32));
+        let _ = self.audio_tx.send(AudioCmd::SetMute(init_rt.is_volume_muted));
+        ctx.emit_state(build_entity_state(&init_rt)).await;
+    }
+
+    async fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.stop_all_players().await;
+        *self.ctx.write().await = None;
+    }
+
+    async fn poll_states(&self) -> Vec<EntityState> {
+        let rt = self.runtime.read().await.clone();
+        vec![build_entity_state(&rt)]
+    }
+
+    async fn handle_command(&self, key: &str, action: &str, data: Value) -> anyhow::Result<()> {
+        if key != "media" {
+            anyhow::bail!("Unknown media_player key: {key}");
+        }
+
+        match action {
+            "play_media" => {
+                self.play_media(&data).await?;
+                return Ok(());
+            }
+            "play" => {
+                let (state, title, artist, cover) = {
+                    let rt = self.runtime.read().await;
+                    (
+                        rt.state.clone(),
+                        rt.media_title.clone(),
+                        rt.media_artist.clone(),
+                        rt.media_image_url.clone(),
+                    )
+                };
+                if state == "paused" {
+                    let _ = self.audio_tx.send(AudioCmd::Resume);
+                    self.emit_runtime("playing", title, artist, cover).await;
+                    return Ok(());
+                }
+            }
+            "pause" => {
+                let (state, title, artist, cover) = {
+                    let rt = self.runtime.read().await;
+                    (
+                        rt.state.clone(),
+                        rt.media_title.clone(),
+                        rt.media_artist.clone(),
+                        rt.media_image_url.clone(),
+                    )
+                };
+                if state == "playing" {
+                    let _ = self.audio_tx.send(AudioCmd::Pause);
+                    self.emit_runtime("paused", title, artist, cover).await;
+                    return Ok(());
+                }
+            }
+            "stop" => {
+                let state = self.runtime.read().await.state.clone();
+                if state != "idle" {
+                    self.stop_all_players().await;
+                    return Ok(());
+                }
+            }
+            "volume_set" => {
+                if let Some(level) = data.get("volume_level").and_then(|v| v.as_f64()) {
+                    let clamped = level.clamp(0.0, 1.0);
+                    let _ = self.audio_tx.send(AudioCmd::SetVolume(clamped as f32));
+                    let rt_snap = {
+                        let mut rt = self.runtime.write().await;
+                        rt.volume_level = clamped;
+                        rt.clone()
+                    };
+                    if let Some(c) = self.ctx.read().await.as_ref() {
+                        c.emit_state(build_entity_state(&rt_snap)).await;
+                    }
+                    if self.config.read().await.mode != "custom" {
+                        return Ok(());
+                    }
+                }
+            }
+            "volume_mute" => {
+                let next_mute = {
+                    let rt = self.runtime.read().await;
+                    data.get("mute")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(!rt.is_volume_muted)
+                };
+                let _ = self.audio_tx.send(AudioCmd::SetMute(next_mute));
+                let rt_snap = {
+                    let mut rt = self.runtime.write().await;
+                    rt.is_volume_muted = next_mute;
+                    rt.clone()
+                };
+                if let Some(c) = self.ctx.read().await.as_ref() {
+                    c.emit_state(build_entity_state(&rt_snap)).await;
+                }
+                if self.config.read().await.mode != "custom" {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+
+        #[cfg(target_os = "windows")]
+        windows::handle_action(action, &data).await?;
+        #[cfg(target_os = "linux")]
+        linux::handle_action(action, &data).await?;
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            tracing::info!("Media action '{action}' with data {data}");
+        }
+
+        if matches!(action, "volume_set" | "volume_mute" | "volume_up" | "volume_down") {
+            let rt = self.runtime.read().await.clone();
+            if let Some(c) = self.ctx.read().await.as_ref() {
+                c.emit_state(build_entity_state(&rt)).await;
+            }
+        }
+        Ok(())
+    }
+}

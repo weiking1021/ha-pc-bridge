@@ -1,0 +1,12 @@
+# Built on the host; never sent to Docker build context.
+client/node_modules
+client/dist
+client/src-tauri/target
+client/src-tauri/gen/schemas
+custom_components/**/__pycache__
+*.pyc
+*.log
+out
+out.tmp-*
+.git
+.vscode

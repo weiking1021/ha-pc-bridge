@@ -1,0 +1,16 @@
+{
+  "domain": "pc_bridge",
+  "name": "PC Bridge",
+  "codeowners": ["@weiking1021"],
+  "config_flow": true,
+  "dependencies": ["http", "zeroconf"],
+  "documentation": "https://github.com/weiking1021/ha-pc-bridge",
+  "iot_class": "local_push",
+  "requirements": ["cryptography>=42.0.0"],
+  "version": "0.1.0",
+  "zeroconf": [
+    {
+      "type": "_pc-bridge._tcp.local."
+    }
+  ]
+}
