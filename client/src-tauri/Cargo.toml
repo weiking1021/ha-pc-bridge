@@ -1,6 +1,6 @@
 [package]
 name = "ha-pc-bridge"
-version = "0.1.2"
+version = "0.1.3"
 description = "Cross-platform PC client for Home Assistant PC Bridge"
 authors = ["weiking1021"]
 license = "MIT"
