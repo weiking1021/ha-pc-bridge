@@ -568,35 +568,49 @@ impl MediaPlayerModule {
         let ctx = Arc::clone(&self.ctx);
         let runtime = Arc::clone(&self.runtime);
 
-        let local_cover = match cover_url {
-            Some(ref u) => {
-                let c = reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(5))
-                    .build()
-                    .ok();
-                if let Some(ref client) = c {
-                    download_cover_to_temp(client, u)
-                        .await
-                        .or_else(|| Some(u.clone()))
-                } else {
-                    Some(u.clone())
-                }
-            }
-            None => None,
-        };
-
         {
             let mut rt = runtime.write().await;
             rt.state = "playing".to_string();
             rt.media_title = title.clone();
             rt.media_artist = artist.clone();
             rt.media_image_url = cover_url.clone();
-            rt.os_cover_url = local_cover.clone();
+            rt.os_cover_url = cover_url.clone();
             let snap = rt.clone();
             drop(rt);
             if let Some(c) = ctx.read().await.as_ref() {
                 c.emit_state(build_entity_state(&snap)).await;
             }
+        }
+
+        if let Some(ref u) = cover_url {
+            let u = u.clone();
+            let play_gen_cov = Arc::clone(&play_gen);
+            let runtime_cov = Arc::clone(&runtime);
+            let audio_tx_cov = audio_tx.clone();
+            tokio::spawn(async move {
+                let Ok(client) = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(5))
+                    .build()
+                else {
+                    return;
+                };
+                if let Some(local_path) = download_cover_to_temp(&client, &u).await {
+                    if play_gen_cov.load(Ordering::SeqCst) != play_id {
+                        return;
+                    }
+                    let (st, t, a) = {
+                        let mut rt = runtime_cov.write().await;
+                        rt.os_cover_url = Some(local_path.clone());
+                        (rt.state.clone(), rt.media_title.clone(), rt.media_artist.clone())
+                    };
+                    let _ = audio_tx_cov.send(AudioCmd::UpdateOsMeta {
+                        state: st,
+                        title: t,
+                        artist: a,
+                        cover_url: Some(local_path),
+                    });
+                }
+            });
         }
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
@@ -612,12 +626,32 @@ impl MediaPlayerModule {
         let shared_for_audio = shared.clone();
         tokio::spawn(async move {
             if ready_rx.await.is_ok() && play_gen.load(Ordering::SeqCst) == play_id {
+                let os_cover = runtime.read().await.os_cover_url.clone();
                 let _ = audio_tx.send(AudioCmd::PlayStream {
                     shared: shared_for_audio,
                     title,
                     artist,
-                    cover_url: local_cover,
+                    cover_url: os_cover,
                 });
+            } else if play_gen.load(Ordering::SeqCst) == play_id {
+                let snap = {
+                    let mut rt = runtime.write().await;
+                    rt.state = "idle".to_string();
+                    rt.media_title = None;
+                    rt.media_artist = None;
+                    rt.media_image_url = None;
+                    rt.os_cover_url = None;
+                    rt.clone()
+                };
+                let _ = audio_tx.send(AudioCmd::UpdateOsMeta {
+                    state: "idle".to_string(),
+                    title: None,
+                    artist: None,
+                    cover_url: None,
+                });
+                if let Some(c) = ctx.read().await.as_ref() {
+                    c.emit_state(build_entity_state(&snap)).await;
+                }
             }
         });
 
@@ -818,7 +852,7 @@ fn spawn_upstream_stream(
             return;
         }
 
-        let total_len: Option<u64> = resp.content_length();
+        let mut total_len: Option<u64> = resp.content_length();
         let content_type: Option<String> = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -859,7 +893,9 @@ fn spawn_upstream_stream(
                     continue;
                 }
                 Ok(None) => {
-                    if let Some(expected) = total_len {
+                    if downloaded == 0 {
+                        Some("upstream returned empty stream (0 bytes)".to_string())
+                    } else if let Some(expected) = total_len {
                         if downloaded < expected {
                             Some(format!("unexpected EOF at {downloaded}/{expected} bytes"))
                         } else {
@@ -885,7 +921,7 @@ fn spawn_upstream_stream(
                 break;
             };
 
-            if auto_resume && retries < MAX_STREAM_RETRIES && downloaded > 0 {
+            if auto_resume && retries < MAX_STREAM_RETRIES {
                 retries += 1;
                 let backoff = Duration::from_millis(500 * (1u64 << (retries - 1).min(3)));
                 tracing::warn!(
@@ -896,58 +932,80 @@ fn spawn_upstream_stream(
                     shared.close();
                     break;
                 }
-                match client
-                    .get(&url)
-                    .header(reqwest::header::RANGE, format!("bytes={downloaded}-"))
-                    .send()
-                    .await
-                {
-                    Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
-                        resp = r;
-                        continue;
-                    }
-                    Ok(mut r) if r.status() == reqwest::StatusCode::OK => {
-                        tracing::info!(
-                            "Server returned 200 OK (no Range); skipping {downloaded} already-buffered bytes to resume"
-                        );
-                        let mut to_skip = downloaded;
-                        let mut skip_ok = true;
-                        while to_skip > 0 {
-                            if play_gen.load(Ordering::SeqCst) != play_id {
-                                shared.close();
-                                return;
-                            }
-                            match r.chunk().await {
-                                Ok(Some(c)) => {
-                                    if (c.len() as u64) <= to_skip {
-                                        to_skip -= c.len() as u64;
-                                    } else {
-                                        let tail = c.slice((to_skip as usize)..);
-                                        to_skip = 0;
-                                        downloaded = downloaded.saturating_add(tail.len() as u64);
-                                        let shared_for_push = shared.clone();
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            shared_for_push.push_chunk(&tail)
-                                        })
-                                        .await;
-                                    }
-                                }
-                                Ok(None) | Err(_) => {
-                                    skip_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if skip_ok {
+                if downloaded == 0 {
+                    match client.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            total_len = r.content_length();
+                            let ct = r
+                                .headers()
+                                .get(reqwest::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            shared.set_meta(total_len, ct);
                             resp = r;
                             continue;
                         }
+                        Ok(r) => {
+                            tracing::warn!("Retry failed for '{url}': HTTP {}", r.status());
+                        }
+                        Err(e) => {
+                            tracing::warn!("Retry request failed for '{url}': {e}");
+                        }
                     }
-                    Ok(r) => {
-                        tracing::warn!("Resume failed for '{url}': HTTP {}", r.status());
-                    }
-                    Err(e) => {
-                        tracing::warn!("Resume request failed for '{url}': {e}");
+                } else {
+                    match client
+                        .get(&url)
+                        .header(reqwest::header::RANGE, format!("bytes={downloaded}-"))
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
+                            resp = r;
+                            continue;
+                        }
+                        Ok(mut r) if r.status() == reqwest::StatusCode::OK => {
+                            tracing::info!(
+                                "Server returned 200 OK (no Range); skipping {downloaded} already-buffered bytes to resume"
+                            );
+                            let mut to_skip = downloaded;
+                            let mut skip_ok = true;
+                            while to_skip > 0 {
+                                if play_gen.load(Ordering::SeqCst) != play_id {
+                                    shared.close();
+                                    return;
+                                }
+                                match r.chunk().await {
+                                    Ok(Some(c)) => {
+                                        if (c.len() as u64) <= to_skip {
+                                            to_skip -= c.len() as u64;
+                                        } else {
+                                            let tail = c.slice((to_skip as usize)..);
+                                            to_skip = 0;
+                                            downloaded = downloaded.saturating_add(tail.len() as u64);
+                                            let shared_for_push = shared.clone();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                shared_for_push.push_chunk(&tail)
+                                            })
+                                            .await;
+                                        }
+                                    }
+                                    Ok(None) | Err(_) => {
+                                        skip_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if skip_ok {
+                                resp = r;
+                                continue;
+                            }
+                        }
+                        Ok(r) => {
+                            tracing::warn!("Resume failed for '{url}': HTTP {}", r.status());
+                        }
+                        Err(e) => {
+                            tracing::warn!("Resume request failed for '{url}': {e}");
+                        }
                     }
                 }
             }
@@ -1347,15 +1405,18 @@ fn run_audio_thread(
                                 Err(e) => {
                                     tracing::warn!("Failed to create rodio sink: {e}");
                                     shared.close();
+                                    was_active = true;
                                 }
                             },
                             Err(e) => {
                                 tracing::warn!("Failed to decode audio stream: {e}");
                                 shared.close();
+                                was_active = true;
                             }
                         }
                     } else {
                         shared.close();
+                        was_active = true;
                     }
                 }
                 AudioCmd::UpdateOsMeta {
@@ -1636,5 +1697,208 @@ impl PcModule for MediaPlayerModule {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn wait_for_stream_end(shared: &StreamShared, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let inner = shared.lock.lock().unwrap();
+                if inner.eof || inner.closed {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for stream completion"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_stream_retries_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let payload = vec![0x55u8; 80 * 1024];
+        let payload_srv = payload.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let data = payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = sock.read(&mut req_buf).await;
+                    if n == 1 {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                    }
+                });
+            }
+        });
+
+        let shared = StreamShared::new();
+        let play_gen = Arc::new(AtomicU64::new(1));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        spawn_upstream_stream(
+            format!("http://{addr}/stream.mp3"),
+            shared.clone(),
+            1,
+            play_gen,
+            true,
+            Some(ready_tx),
+        );
+
+        let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("ready_rx timed out");
+        assert!(ready.is_ok(), "expected stream to recover and signal ready");
+        wait_for_stream_end(&shared, Duration::from_secs(5)).await;
+
+        let (pushed, _, err) = shared.snapshot_status();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(pushed, payload.len() as u64);
+        assert!(err.is_none(), "unexpected stream error: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn empty_stream_no_resume_fails_and_resets_module_to_idle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = sock.read(&mut req_buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let cfg = MediaPlayerConfig {
+            mode: "built_in".to_string(),
+            custom_command: String::new(),
+            auto_resume_on_disconnect: false,
+        };
+        let module = MediaPlayerModule::new(cfg);
+        module
+            .play_media(&json!({
+                "media_id": format!("http://{addr}/empty.mp3"),
+                "extra": { "title": "Empty Test" }
+            }))
+            .await
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let states = module.poll_states().await;
+            if states[0].state == json!("idle") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "module stayed in {:?} instead of resetting to idle after 0-byte stream failure",
+                states[0].state
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        module.stop().await;
+    }
+
+    #[tokio::test]
+    async fn mid_stream_drop_resumes_via_range_and_200_skip() {
+        for support_range in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicU64::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let payload = vec![0x33u8; 96 * 1024];
+            let payload_srv = payload.clone();
+
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let data = payload_srv.clone();
+                    tokio::spawn(async move {
+                        let mut req_buf = [0u8; 2048];
+                        let read_n = sock.read(&mut req_buf).await.unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&req_buf[..read_n]);
+                        if n == 1 {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data[..40 * 1024]).await;
+                            let _ = sock.shutdown().await;
+                        } else if support_range && req_str.contains("Range: bytes=40960-") {
+                            let rest = &data[40 * 1024..];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nContent-Range: bytes 40960-{}/{}\r\n\r\n",
+                                rest.len(),
+                                data.len() - 1,
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(rest).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        }
+                    });
+                }
+            });
+
+            let shared = StreamShared::new();
+            let play_gen = Arc::new(AtomicU64::new(1));
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            spawn_upstream_stream(
+                format!("http://{addr}/track.mp3"),
+                shared.clone(),
+                1,
+                play_gen,
+                true,
+                Some(ready_tx),
+            );
+
+            assert!(ready_rx.await.is_ok());
+            wait_for_stream_end(&shared, Duration::from_secs(5)).await;
+            let (pushed, _, err) = shared.snapshot_status();
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            assert_eq!(pushed, payload.len() as u64);
+            assert!(err.is_none(), "support_range={support_range} err={err:?}");
+        }
     }
 }
