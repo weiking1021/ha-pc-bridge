@@ -31,6 +31,7 @@ export interface MediaPlayerConfig {
   mode: "built_in" | "custom" | string;
   custom_command: string;
   auto_resume_on_disconnect: boolean;
+  output_device: string | null;
 }
 
 export interface AppSnapshot {

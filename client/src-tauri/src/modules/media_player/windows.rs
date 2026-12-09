@@ -87,6 +87,21 @@ pub fn get_volume_state() -> Option<(f64, bool)> {
     })
 }
 
+pub fn get_default_audio_device_id() -> Option<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()?;
+        let id = device.GetId().ok()?;
+        let s = id.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as *const _));
+        s
+    }
+}
+
 pub async fn handle_action(action: &str, data: &Value) -> anyhow::Result<()> {
     match action {
         "play" | "pause" | "play_pause" => send_vk(VK_MEDIA_PLAY_PAUSE),

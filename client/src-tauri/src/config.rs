@@ -11,6 +11,8 @@ pub struct MediaPlayerConfig {
     pub custom_command: String,
     #[serde(default = "default_true")]
     pub auto_resume_on_disconnect: bool,
+    #[serde(default)]
+    pub output_device: Option<String>,
 }
 
 impl Default for MediaPlayerConfig {
@@ -19,6 +21,7 @@ impl Default for MediaPlayerConfig {
             mode: "built_in".to_string(),
             custom_command: String::new(),
             auto_resume_on_disconnect: true,
+            output_device: None,
         }
     }
 }

@@ -227,12 +227,18 @@ async fn set_idle_config(
 }
 
 #[tauri::command]
+fn list_audio_output_devices() -> Vec<String> {
+    modules::media_player::list_output_devices()
+}
+
+#[tauri::command]
 async fn set_media_player_config(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     mode: String,
     custom_command: String,
     auto_resume_on_disconnect: Option<bool>,
+    output_device: Option<String>,
 ) -> Result<AppSnapshot, String> {
     let normalized_mode = if mode == "custom" {
         "custom".to_string()
@@ -240,10 +246,14 @@ async fn set_media_player_config(
         "built_in".to_string()
     };
     let prev_resume = state.config.read().await.media_player.auto_resume_on_disconnect;
+    let normalized_device = output_device
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let next_cfg = MediaPlayerConfig {
         mode: normalized_mode,
         custom_command: custom_command.trim().to_string(),
         auto_resume_on_disconnect: auto_resume_on_disconnect.unwrap_or(prev_resume),
+        output_device: normalized_device,
     };
     {
         let mut cfg = state.config.write().await;
@@ -545,6 +555,7 @@ pub fn run() {
             set_launch_at_login,
             set_idle_config,
             set_media_player_config,
+            list_audio_output_devices,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

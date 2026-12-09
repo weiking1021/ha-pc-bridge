@@ -9,6 +9,7 @@ let snapshot: AppSnapshot | null = null;
 let activeTab: TabId = "modules";
 let selectedModuleId: string | null = null;
 let countdownTimer: number | null = null;
+let audioOutputDevices: string[] = [];
 
 const tabModulesEl = document.getElementById("tab-modules")!;
 const tabPairingEl = document.getElementById("tab-pairing")!;
@@ -196,6 +197,26 @@ function renderModules() {
                 true,
               )}
             </div>
+            <div id="mp-output-wrap" style="${snapshot.media_player.mode === "custom" ? "display:none;" : ""}">
+              <label class="muted" style="display:block; margin-bottom:6px; font-size:0.84rem;">${t(l, "mediaOutputDeviceLabel")}</label>
+              <div id="mp-output-select-host">
+                ${renderCustomSelect(
+                  "mp-output-select",
+                  [
+                    { value: "", label: t(l, "mediaOutputDeviceDefault") },
+                    ...Array.from(
+                      new Set([
+                        ...audioOutputDevices,
+                        ...(snapshot.media_player.output_device ? [snapshot.media_player.output_device] : []),
+                      ]),
+                    ).map((d) => ({ value: d, label: d })),
+                  ],
+                  snapshot.media_player.output_device ?? "",
+                  true,
+                )}
+              </div>
+              <p class="muted" style="margin:6px 0 0 0; font-size:0.8rem;">${escapeHtml(t(l, "mediaOutputDeviceHint"))}</p>
+            </div>
             <div id="mp-custom-wrap" style="${snapshot.media_player.mode === "custom" ? "" : "display:none;"}">
               <label class="muted" style="display:block; margin-bottom:6px; font-size:0.84rem;">${t(l, "mediaCustomCmdLabel")}</label>
               <input type="text" id="mp-custom-cmd" value="${escapeHtml(snapshot.media_player.custom_command)}" placeholder="${escapeHtml(t(l, "mediaCustomCmdPlaceholder"))}" style="width:100%;" />
@@ -285,17 +306,56 @@ function renderModules() {
         if (wrap) {
           wrap.style.display = val === "custom" ? "" : "none";
         }
+        const outWrap = document.getElementById("mp-output-wrap");
+        if (outWrap) {
+          outWrap.style.display = val === "custom" ? "none" : "";
+        }
       });
+
+      bindCustomSelect("mp-output-select", () => {});
+
+      if (mod.id === "media_player") {
+        void invoke<string[]>("list_audio_output_devices").then((devices) => {
+          const same =
+            devices.length === audioOutputDevices.length &&
+            devices.every((v, i) => v === audioOutputDevices[i]);
+          if (same) return;
+          audioOutputDevices = devices;
+          const host = document.getElementById("mp-output-select-host");
+          if (!host || !snapshot) return;
+          const curVal =
+            document.getElementById("mp-output-select")?.dataset.value ??
+            snapshot.media_player.output_device ??
+            "";
+          host.innerHTML = renderCustomSelect(
+            "mp-output-select",
+            [
+              { value: "", label: t(l, "mediaOutputDeviceDefault") },
+              ...Array.from(
+                new Set([
+                  ...audioOutputDevices,
+                  ...(curVal ? [curVal] : []),
+                ]),
+              ).map((d) => ({ value: d, label: d })),
+            ],
+            curVal,
+            true,
+          );
+          bindCustomSelect("mp-output-select", () => {});
+        });
+      }
 
       document.getElementById("btn-save-mp")?.addEventListener("click", async () => {
         const modeEl = document.getElementById("mp-mode-select");
         const cmdEl = document.getElementById("mp-custom-cmd") as HTMLInputElement | null;
         const resumeEl = document.getElementById("mp-auto-resume") as HTMLInputElement | null;
+        const outputEl = document.getElementById("mp-output-select");
         if (!modeEl) return;
         snapshot = await invoke<AppSnapshot>("set_media_player_config", {
           mode: modeEl.dataset.value ?? "built_in",
           customCommand: cmdEl?.value ?? "",
           autoResumeOnDisconnect: resumeEl?.checked ?? true,
+          outputDevice: outputEl?.dataset.value ? outputEl.dataset.value : null,
         });
         renderModules();
         const savedEl = document.getElementById("mp-saved-msg");

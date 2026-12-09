@@ -15,7 +15,8 @@ use axum::{
     routing::get,
 };
 use futures_util::stream;
-use rodio::{Decoder, OutputStream, Sink};
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use serde_json::{Value, json};
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig};
 use std::collections::VecDeque;
@@ -28,6 +29,126 @@ use tokio::sync::{Mutex, RwLock};
 
 const PREFIX_CACHE_BYTES: usize = 256 * 1024;
 const MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+fn current_default_audio_device_id() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::get_default_audio_device_id();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+pub fn list_output_devices() -> Vec<String> {
+    let host = rodio::cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = devices
+        .filter_map(|d| d.name().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn open_default_output() -> Option<(OutputStream, OutputStreamHandle)> {
+    match OutputStream::try_default() {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            tracing::warn!("No audio output device available for built-in media player: {e}");
+            None
+        }
+    }
+}
+
+fn open_output_for(preferred: Option<&str>) -> Option<(OutputStream, OutputStreamHandle)> {
+    let Some(name) = preferred.map(str::trim).filter(|s| !s.is_empty()) else {
+        return open_default_output();
+    };
+    let host = rodio::cpal::default_host();
+    let Ok(mut devices) = host.output_devices() else {
+        tracing::warn!("Failed to enumerate audio output devices for '{name}'");
+        return None;
+    };
+    let Some(dev) = devices.find(|d| d.name().ok().as_deref() == Some(name)) else {
+        tracing::warn!("Selected audio output device '{name}' not found");
+        return None;
+    };
+    match OutputStream::try_from_device(&dev) {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            tracing::warn!("Failed to open audio output device '{name}': {e}");
+            None
+        }
+    }
+}
+
+struct SharedSourceSlot {
+    source: StdMutex<Option<Box<dyn Source<Item = i16> + Send>>>,
+    finished: AtomicBool,
+}
+
+struct SwitchableSource {
+    slot: Arc<SharedSourceSlot>,
+    active: Arc<AtomicBool>,
+    channels: u16,
+    sample_rate: u32,
+}
+
+impl Iterator for SwitchableSource {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self.slot.source.lock().unwrap();
+        let Some(ref mut src) = *guard else {
+            return None;
+        };
+        match src.next() {
+            Some(sample) => Some(sample),
+            None => {
+                self.slot.finished.store(true, Ordering::Release);
+                *guard = None;
+                None
+            }
+        }
+    }
+}
+
+impl Source for SwitchableSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        if !self.active.load(Ordering::Acquire) {
+            return Some(0);
+        }
+        let guard = self.slot.source.lock().unwrap();
+        guard.as_ref().and_then(|s| s.current_frame_len())
+    }
+
+    fn channels(&self) -> u16 {
+        let guard = self.slot.source.lock().unwrap();
+        guard.as_ref().map(|s| s.channels()).unwrap_or(self.channels)
+    }
+
+    fn sample_rate(&self) -> u32 {
+        let guard = self.slot.source.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|s| s.sample_rate())
+            .unwrap_or(self.sample_rate)
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        let guard = self.slot.source.lock().unwrap();
+        guard.as_ref().and_then(|s| s.total_duration())
+    }
+}
 
 fn current_os_volume() -> Option<(f64, bool)> {
     #[cfg(target_os = "windows")]
@@ -312,6 +433,7 @@ enum AudioCmd {
     Stop,
     SetVolume(f32),
     SetMute(bool),
+    SetOutputDevice(Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -381,9 +503,15 @@ impl MediaPlayerModule {
         let rt_clone = Arc::clone(&runtime);
         let ctx_clone = Arc::clone(&ctx);
         let tx_clone = audio_tx.clone();
+        let init_device = initial_config
+            .output_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         std::thread::Builder::new()
             .name("ha-pc-bridge-audio".to_string())
-            .spawn(move || run_audio_thread(audio_rx, tx_clone, rt_clone, ctx_clone))
+            .spawn(move || run_audio_thread(audio_rx, tx_clone, rt_clone, ctx_clone, init_device))
             .expect("failed to spawn audio playback thread");
 
         Self {
@@ -411,7 +539,14 @@ impl MediaPlayerModule {
     }
 
     pub async fn update_config(&self, cfg: MediaPlayerConfig) {
+        let next_dev = cfg
+            .output_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         *self.config.write().await = cfg;
+        let _ = self.audio_tx.send(AudioCmd::SetOutputDevice(next_dev));
     }
 
     async fn emit_runtime(
@@ -1249,17 +1384,19 @@ fn run_audio_thread(
     self_tx: std_mpsc::Sender<AudioCmd>,
     runtime: Arc<RwLock<RuntimeStatus>>,
     ctx: Arc<RwLock<Option<ModuleContext>>>,
+    mut preferred_device: Option<String>,
 ) {
-    let audio_out = OutputStream::try_default();
-    if audio_out.is_err() {
-        tracing::warn!("No audio output device available for built-in media player");
-    }
-    let handle = audio_out.as_ref().ok().map(|(_, h)| h);
+    let mut audio_out: Option<(OutputStream, OutputStreamHandle)> = None;
+    let mut last_device_id = current_default_audio_device_id();
 
     let mut controls: Option<MediaControls> = None;
     let mut sink: Option<Sink> = None;
     let mut active_shared: Option<StreamShared> = None;
+    let mut active_slot: Option<Arc<SharedSourceSlot>> = None;
+    let mut active_flag: Option<Arc<AtomicBool>> = None;
+    let mut is_paused = false;
     let mut was_active = false;
+    let mut tick_count: u64 = 0;
     let mut current_vol: f32 = 1.0;
     let mut current_muted: bool = false;
     let mut current_title: Option<String> = None;
@@ -1375,9 +1512,14 @@ fn run_audio_thread(
                     artist,
                     cover_url,
                 } => {
+                    if let Some(old_flag) = active_flag.take() {
+                        old_flag.store(false, Ordering::Release);
+                    }
+                    active_slot = None;
                     if let Some(old) = sink.take() {
                         old.stop();
                     }
+                    is_paused = false;
                     current_title = title;
                     current_artist = artist;
                     current_cover = cover_url;
@@ -1388,26 +1530,64 @@ fn run_audio_thread(
                         current_artist.as_deref(),
                         current_cover.as_deref(),
                     );
-                    if let Some(h) = handle {
+                    let dev_id = current_default_audio_device_id();
+                    if audio_out.is_none()
+                        || (preferred_device.is_none() && dev_id.is_some() && dev_id != last_device_id)
+                    {
+                        audio_out = open_output_for(preferred_device.as_deref());
+                        last_device_id = dev_id;
+                    }
+                    if audio_out.is_some() {
                         let reader = StreamingAudioReader {
                             shared: shared.clone(),
                         };
                         match Decoder::new(reader) {
-                            Ok(source) => match Sink::try_new(h) {
-                                Ok(new_sink) => {
-                                    new_sink.set_volume(if current_muted { 0.0 } else { current_vol });
-                                    new_sink.append(source);
-                                    new_sink.play();
-                                    sink = Some(new_sink);
-                                    active_shared = Some(shared.clone());
-                                    was_active = true;
+                            Ok(source) => {
+                                let channels = source.channels();
+                                let sample_rate = source.sample_rate();
+                                let slot = Arc::new(SharedSourceSlot {
+                                    source: StdMutex::new(Some(Box::new(source))),
+                                    finished: AtomicBool::new(false),
+                                });
+                                let sink_res = audio_out
+                                    .as_ref()
+                                    .and_then(|(_, h)| Sink::try_new(h).ok());
+                                let new_sink_res = match sink_res {
+                                    Some(s) => Ok(s),
+                                    None => {
+                                        audio_out = open_output_for(preferred_device.as_deref());
+                                        last_device_id = current_default_audio_device_id();
+                                        match audio_out.as_ref() {
+                                            Some((_, h)) => Sink::try_new(h)
+                                                .map_err(|e| e.to_string()),
+                                            None => Err("no output device".to_string()),
+                                        }
+                                    }
+                                };
+                                match new_sink_res {
+                                    Ok(new_sink) => {
+                                        let flag = Arc::new(AtomicBool::new(true));
+                                        new_sink.set_volume(if current_muted { 0.0 } else { current_vol });
+                                        new_sink.append(SwitchableSource {
+                                            slot: Arc::clone(&slot),
+                                            active: Arc::clone(&flag),
+                                            channels,
+                                            sample_rate,
+                                        });
+                                        new_sink.play();
+                                        sink = Some(new_sink);
+                                        active_slot = Some(slot);
+                                        active_flag = Some(flag);
+                                        active_shared = Some(shared.clone());
+                                        was_active = true;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Failed to create rodio sink: {e}");
+                                        shared.close();
+                                        was_active = true;
+                                    }
                                 }
-                                Err(e) => {
-                                    tracing::warn!("Failed to create rodio sink: {e}");
-                                    shared.close();
-                                    was_active = true;
-                                }
-                            },
+                            }
                             Err(e) => {
                                 tracing::warn!("Failed to decode audio stream: {e}");
                                 shared.close();
@@ -1437,19 +1617,27 @@ fn run_audio_thread(
                     );
                 }
                 AudioCmd::Pause => {
+                    is_paused = true;
                     if let Some(ref s) = sink {
                         s.pause();
                     }
                 }
                 AudioCmd::Resume => {
+                    is_paused = false;
                     if let Some(ref s) = sink {
                         s.play();
                     }
                 }
                 AudioCmd::Stop => {
+                    if let Some(old_flag) = active_flag.take() {
+                        old_flag.store(false, Ordering::Release);
+                    }
+                    active_slot = None;
                     if let Some(old) = sink.take() {
                         old.stop();
                     }
+                    audio_out = None;
+                    is_paused = false;
                     active_shared = None;
                     was_active = false;
                     current_title = None;
@@ -1469,15 +1657,136 @@ fn run_audio_thread(
                         s.set_volume(if current_muted { 0.0 } else { current_vol });
                     }
                 }
+                AudioCmd::SetOutputDevice(next_dev) => {
+                    let normalized = next_dev
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if normalized != preferred_device {
+                        tracing::info!(
+                            "Preferred audio output device updated: {preferred_device:?} -> {normalized:?}"
+                        );
+                        preferred_device = normalized;
+                        last_device_id = current_default_audio_device_id();
+                        if was_active {
+                            if let Some(ref slot) = active_slot {
+                                if !slot.finished.load(Ordering::Acquire) {
+                                    if let Some(old_flag) = active_flag.take() {
+                                        old_flag.store(false, Ordering::Release);
+                                    }
+                                    if let Some(old_sink) = sink.take() {
+                                        old_sink.stop();
+                                    }
+                                    audio_out = open_output_for(preferred_device.as_deref());
+                                    if let Some((_, ref h)) = audio_out {
+                                        match Sink::try_new(h) {
+                                            Ok(new_sink) => {
+                                                let flag = Arc::new(AtomicBool::new(true));
+                                                let guard = slot.source.lock().unwrap();
+                                                let (channels, sample_rate) = guard
+                                                    .as_ref()
+                                                    .map(|s| (s.channels(), s.sample_rate()))
+                                                    .unwrap_or((2, 44100));
+                                                drop(guard);
+                                                new_sink.set_volume(if current_muted { 0.0 } else { current_vol });
+                                                new_sink.append(SwitchableSource {
+                                                    slot: Arc::clone(slot),
+                                                    active: Arc::clone(&flag),
+                                                    channels,
+                                                    sample_rate,
+                                                });
+                                                if is_paused {
+                                                    new_sink.pause();
+                                                } else {
+                                                    new_sink.play();
+                                                }
+                                                sink = Some(new_sink);
+                                                active_flag = Some(flag);
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!("Failed to switch rodio sink to selected device: {e}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            audio_out = None;
+                        }
+                    }
+                }
             },
             Err(std_mpsc::RecvTimeoutError::Timeout) => {}
             Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
+        tick_count = tick_count.wrapping_add(1);
+        if preferred_device.is_none() && tick_count % 4 == 0 {
+            let dev_id = current_default_audio_device_id();
+            if dev_id.is_some() && dev_id != last_device_id {
+                tracing::info!(
+                    "Default audio output device changed ({last_device_id:?} -> {dev_id:?}); switching output stream"
+                );
+                last_device_id = dev_id;
+                if was_active {
+                    if let Some(ref slot) = active_slot {
+                        if !slot.finished.load(Ordering::Acquire) {
+                            if let Some(old_flag) = active_flag.take() {
+                                old_flag.store(false, Ordering::Release);
+                            }
+                            if let Some(old_sink) = sink.take() {
+                                old_sink.stop();
+                            }
+                            audio_out = open_output_for(None);
+                            if let Some((_, ref h)) = audio_out {
+                                match Sink::try_new(h) {
+                                    Ok(new_sink) => {
+                                        let flag = Arc::new(AtomicBool::new(true));
+                                        let guard = slot.source.lock().unwrap();
+                                        let (channels, sample_rate) = guard
+                                            .as_ref()
+                                            .map(|s| (s.channels(), s.sample_rate()))
+                                            .unwrap_or((2, 44100));
+                                        drop(guard);
+                                        new_sink.set_volume(if current_muted { 0.0 } else { current_vol });
+                                        new_sink.append(SwitchableSource {
+                                            slot: Arc::clone(slot),
+                                            active: Arc::clone(&flag),
+                                            channels,
+                                            sample_rate,
+                                        });
+                                        if is_paused {
+                                            new_sink.pause();
+                                        } else {
+                                            new_sink.play();
+                                        }
+                                        sink = Some(new_sink);
+                                        active_flag = Some(flag);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Failed to switch rodio sink to new device: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    audio_out = None;
+                }
+            }
+        }
+
         if was_active {
             let is_done = sink.as_ref().map(|s| s.empty()).unwrap_or(true);
             if is_done {
+                if let Some(old_flag) = active_flag.take() {
+                    old_flag.store(false, Ordering::Release);
+                }
+                active_slot = None;
                 sink = None;
+                audio_out = None;
+                is_paused = false;
                 was_active = false;
                 if let Some(shared_stream) = active_shared.take() {
                     let (pushed, expected, err) = shared_stream.snapshot_status();
@@ -1807,6 +2116,7 @@ mod tests {
             mode: "built_in".to_string(),
             custom_command: String::new(),
             auto_resume_on_disconnect: false,
+            output_device: None,
         };
         let module = MediaPlayerModule::new(cfg);
         module
@@ -1900,5 +2210,76 @@ mod tests {
             assert_eq!(pushed, payload.len() as u64);
             assert!(err.is_none(), "support_range={support_range} err={err:?}");
         }
+    }
+
+    struct VecSource {
+        data: Vec<i16>,
+        idx: usize,
+    }
+
+    impl Iterator for VecSource {
+        type Item = i16;
+        fn next(&mut self) -> Option<i16> {
+            if self.idx < self.data.len() {
+                let v = self.data[self.idx];
+                self.idx += 1;
+                Some(v)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Source for VecSource {
+        fn current_frame_len(&self) -> Option<usize> {
+            None
+        }
+        fn channels(&self) -> u16 {
+            2
+        }
+        fn sample_rate(&self) -> u32 {
+            44100
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    #[test]
+    fn switchable_source_transfers_samples_seamlessly() {
+        let samples: Vec<i16> = (0..100).collect();
+        let slot = Arc::new(SharedSourceSlot {
+            source: StdMutex::new(Some(Box::new(VecSource {
+                data: samples.clone(),
+                idx: 0,
+            }))),
+            finished: AtomicBool::new(false),
+        });
+
+        let flag1 = Arc::new(AtomicBool::new(true));
+        let mut s1 = SwitchableSource {
+            slot: Arc::clone(&slot),
+            active: Arc::clone(&flag1),
+            channels: 2,
+            sample_rate: 44100,
+        };
+        let first_part: Vec<i16> = (0..37).filter_map(|_| s1.next()).collect();
+        assert_eq!(first_part, samples[..37]);
+
+        // Simulate switching audio device mid-playback
+        flag1.store(false, Ordering::Release);
+        assert_eq!(s1.next(), None);
+        assert!(!slot.finished.load(Ordering::Acquire));
+
+        let flag2 = Arc::new(AtomicBool::new(true));
+        let mut s2 = SwitchableSource {
+            slot: Arc::clone(&slot),
+            active: Arc::clone(&flag2),
+            channels: 2,
+            sample_rate: 44100,
+        };
+        let second_part: Vec<i16> = s2.by_ref().collect();
+        assert_eq!(second_part, samples[37..]);
+        assert!(slot.finished.load(Ordering::Acquire));
     }
 }
